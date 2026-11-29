@@ -119,7 +119,10 @@ _roles: dict[int, dict[str, int]] = {}
 # last known nickname per (guild, user), so renames can be logged as old -> new
 _nicks: dict[tuple[int, int], str | None] = {}
 # which voice channel each (guild, user) is in
-_voice: dict[tuple[int, int], int] = {}
+# Fluxer tracks voice per CONNECTION (a user can have more than one), so key on
+# (guild, user, connection_id) -> channel, and remember each state's version
+_voice: dict[tuple[int, int, str], int] = {}
+_voice_ver: dict[tuple[int, int, str], int] = {}
 # ids of /dev/pts/* channels we own
 _spawned: set[int] = set()
 _vc_lock = asyncio.Lock()
@@ -134,7 +137,13 @@ class SystemdBot(fluxer.Client):
 
     async def _dispatch(self, event_name: str, data: Any) -> None:
         await super()._dispatch(event_name, data)
-        if event_name == "GUILD_CREATE":
+        if event_name == "VOICE_STATE_UPDATE":
+            # raw payload: fluxer.py's VoiceState model drops connection_id/version
+            try:
+                await _on_voice_state(data)
+            except Exception:
+                log.exception("voice state handling failed")
+        elif event_name == "GUILD_CREATE":
             try:
                 await _on_guild_ready(data)
             except Exception:
@@ -274,7 +283,7 @@ async def _on_guild_ready(data: dict[str, Any]) -> None:
 
     for vs in data.get("voice_states", []):
         if vs.get("channel_id"):
-            _voice[(guild_id, int(vs["user_id"]))] = int(vs["channel_id"])
+            _voice[(guild_id, int(vs["user_id"]), vs.get("connection_id") or "")] = int(vs["channel_id"])
 
     # adopt leftover pts channels from before a restart; clear out the empty ones
     for ch in guild_channels(guild_id):
@@ -508,38 +517,57 @@ async def admin_command(msg: fluxer.Message, guild_id: int, body: str):
 
 # ─── join-to-create voice ────────────────────────────────────────────────────
 def occupants(guild_id: int, channel_id: int) -> int:
-    return sum(1 for (g, _), c in _voice.items() if g == guild_id and c == channel_id)
+    """Number of voice connections currently in a channel."""
+    return sum(1 for (g, _, _), c in _voice.items() if g == guild_id and c == channel_id)
 
 
-@bot.event
-async def on_voice_state_update(vs: fluxer.VoiceState):
-    if vs.guild_id is None or (bot.user and vs.user_id == bot.user.id):
+async def _on_voice_state(data: dict[str, Any]) -> None:
+    if not data.get("guild_id") or not data.get("user_id"):
+        return   # DM/group call, not ours
+    guild_id, user_id = int(data["guild_id"]), int(data["user_id"])
+    if bot.user and user_id == bot.user.id:
         return
-    key = (vs.guild_id, vs.user_id)
+    conn = data.get("connection_id") or ""
+    key = (guild_id, user_id, conn)
+
+    # versions only go up; ignore anything older than what we've seen
+    version = data.get("version")
+    if isinstance(version, int):
+        if version < _voice_ver.get(key, -1):
+            return
+        _voice_ver[key] = version
+
     before = _voice.get(key)
-    after = vs.channel_id
+    after = int(data["channel_id"]) if data.get("channel_id") else None
     if after is None:
         _voice.pop(key, None)
+        _voice_ver.pop(key, None)
     else:
         _voice[key] = after
     if before == after:
         return   # mute/deafen/stream toggle, not a move
 
-    lobby = find_channel(vs.guild_id, LOBBY_VC_NAME, VOICE_CHANNEL)
+    lobby = find_channel(guild_id, LOBBY_VC_NAME, VOICE_CHANNEL)
     if after is not None and lobby is not None and after == lobby.id:
-        await spawn_pts(vs.guild_id, vs.user_id, lobby)
+        # background task: don't hold up the gateway while we create/move
+        asyncio.create_task(spawn_pts(guild_id, user_id, conn, lobby))
 
-    if before is not None and before in _spawned and occupants(vs.guild_id, before) == 0:
-        asyncio.create_task(delete_if_still_empty(vs.guild_id, before))
+    if before is not None and before in _spawned and occupants(guild_id, before) == 0:
+        asyncio.create_task(delete_if_still_empty(guild_id, before))
 
 
-async def move_member(guild_id: int, user_id: int, channel_id: int, reason: str) -> str | None:
-    """Move a member into a voice channel. Returns None on success, else the error.
+async def move_member(guild_id: int, user_id: int, conn: str, channel_id: int,
+                      reason: str) -> str | None:
+    """Move ONE voice connection into a channel. Returns None on success, else the error.
+    Moving without connection_id would drag every connection the user has (e.g. the
+    one still closing in their old channel) along too, which breaks their client.
     Retries USER_NOT_IN_VOICE briefly: the join event can beat Fluxer's own state."""
+    extra = {"connection_id": conn} if conn else {}
     err = "unknown error"
     for attempt in range(3):
         try:
-            await http().modify_guild_member(guild_id, user_id, channel_id=channel_id, reason=reason)
+            await http().modify_guild_member(guild_id, user_id, channel_id=channel_id,
+                                             reason=reason, **extra)
             return None
         except fluxer.HTTPException as e:
             err = str(e)
@@ -562,7 +590,7 @@ async def remove_pts(channel_id: int) -> None:
     bot._channels.pop(channel_id, None)
 
 
-async def spawn_pts(guild_id: int, user_id: int, lobby: fluxer.Channel):
+async def spawn_pts(guild_id: int, user_id: int, conn: str, lobby: fluxer.Channel):
     # anti-spam: one spawn per user per PTS_COOLDOWN seconds
     now = asyncio.get_running_loop().time()
     if now - _last_spawn.get((guild_id, user_id), -PTS_COOLDOWN) < PTS_COOLDOWN:
@@ -570,13 +598,15 @@ async def spawn_pts(guild_id: int, user_id: int, lobby: fluxer.Channel):
     _last_spawn[(guild_id, user_id)] = now
 
     async with _vc_lock:
+        if _voice.get((guild_id, user_id, conn)) != lobby.id:
+            return   # they already left the lobby while we were waiting
         siblings = [c for c in guild_channels(guild_id)
                     if c.type == VOICE_CHANNEL and c.parent_id == lobby.parent_id]
 
         # 1) reuse an empty spawned pts if there is one
         for c in siblings:
             if c.id in _spawned and occupants(guild_id, c.id) == 0:
-                err = await move_member(guild_id, user_id, c.id, "reused empty pts")
+                err = await move_member(guild_id, user_id, conn, c.id, "reused empty pts")
                 if err:
                     await journal(guild_id, f"```\n! pts: couldn't move <@{user_id}>: {err}\n```")
                 return   # never fall through to creating another channel
@@ -615,7 +645,7 @@ async def spawn_pts(guild_id: int, user_id: int, lobby: fluxer.Channel):
         bot._channels[ch.id] = ch
         _spawned.add(ch.id)
 
-        err = await move_member(guild_id, user_id, ch.id, "moved to spawned pts")
+        err = await move_member(guild_id, user_id, conn, ch.id, "moved to spawned pts")
         if err:
             # don't leave an empty channel behind
             await remove_pts(ch.id)
