@@ -51,6 +51,7 @@ import fluxer
 from fluxer import Intents
 
 # ─── CONFIG (all from the environment / .env, see .env.example) ──────────────
+# Channel settings take either a channel ID or a channel name.
 _missing: list[str] = []
 
 
@@ -161,9 +162,14 @@ def guild_channels(guild_id: int) -> list[fluxer.Channel]:
     return [c for c in bot._channels.values() if c.guild_id == guild_id]
 
 
-def find_channel(guild_id: int, name: str, ctype: int | None = None) -> fluxer.Channel | None:
+def is_channel(ch: fluxer.Channel, ref: str) -> bool:
+    """Channel settings accept either a channel ID (all digits) or a name."""
+    return ch.id == int(ref) if ref.isdigit() else ch.name == ref
+
+
+def find_channel(guild_id: int, ref: str, ctype: int | None = None) -> fluxer.Channel | None:
     for c in guild_channels(guild_id):
-        if c.name == name and (ctype is None or c.type == ctype):
+        if is_channel(c, ref) and (ctype is None or c.type == ctype):
             return c
     return None
 
@@ -330,7 +336,7 @@ async def on_message(msg: fluxer.Message):
     guild_id = ch.guild_id
 
     # null purge applies to EVERYONE, including the bot's own messages
-    if ch.name == NULL_CHANNEL:
+    if is_channel(ch, NULL_CHANNEL):
         asyncio.create_task(delete_later(msg.channel_id, msg.id, NULL_PURGE_AFTER))
 
     if msg.author.bot:
@@ -339,17 +345,18 @@ async def on_message(msg: fluxer.Message):
     content = msg.content.strip()
     lower = content.lower()
 
-    if ch.name in (RULES_CHANNEL, BOT_CHANNEL):
-        ttl = REPLY_TTL if ch.name == RULES_CHANNEL else None
+    in_rules = is_channel(ch, RULES_CHANNEL)
+    if in_rules or is_channel(ch, BOT_CHANNEL):
+        ttl = REPLY_TTL if in_rules else None
         if lower.startswith("sudo accept-rules"):
             await cmd_sudo(msg, guild_id, content[len("sudo accept-rules"):].strip(), ttl)
             return
         if lower == "login" or lower.startswith("login "):
-            if ch.name == RULES_CHANNEL:
+            if in_rules:
                 await delete_quiet(msg.channel_id, msg.id)
             await cmd_login(msg, guild_id, content[len("login"):].strip(), ttl)
             return
-        if ch.name == RULES_CHANNEL and not content.startswith(ADMIN_PREFIX):
+        if in_rules and not content.startswith(ADMIN_PREFIX):
             # keep #rules clean: anything that isn't a command goes
             await delete_quiet(msg.channel_id, msg.id)
             return
