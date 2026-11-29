@@ -101,6 +101,8 @@ LOBBY_VC_NAME    = env("LOBBY_VC")               # join THIS channel -> get your
 PTS_PREFIX       = env("PTS_PREFIX")             # spawned channels: <prefix>0, <prefix>1...
 PTS_EMPTY_DELAY  = env_int("PTS_EMPTY_DELAY")    # seconds a pts must stay empty before delete
 PTS_BITRATE      = env_int("PTS_BITRATE")        # dropped automatically if the server refuses it
+PTS_COOLDOWN     = env_int("PTS_COOLDOWN")       # seconds between spawns per user (anti-spam)
+PTS_MAX          = env_int("PTS_MAX")            # most spawned channels allowed at once
 
 ADMIN_PREFIX     = env("ADMIN_PREFIX")
 # ─────────────────────────────────────────────────────────────────────────────
@@ -121,6 +123,9 @@ _voice: dict[tuple[int, int], int] = {}
 # ids of /dev/pts/* channels we own
 _spawned: set[int] = set()
 _vc_lock = asyncio.Lock()
+# last spawn time per (guild, user), for the cooldown
+_last_spawn: dict[tuple[int, int], float] = {}
+_sweeper: asyncio.Task | None = None
 
 
 class SystemdBot(fluxer.Client):
@@ -287,6 +292,9 @@ async def _on_guild_ready(data: dict[str, Any]) -> None:
 
 @bot.event
 async def on_ready():
+    global _sweeper
+    if _sweeper is None:
+        _sweeper = asyncio.create_task(sweep_pts())
     print(f"systemd[1]: reached target Multi-User Lounge. logged in as {bot.user}")
 
 
@@ -525,16 +533,42 @@ async def on_voice_state_update(vs: fluxer.VoiceState):
         asyncio.create_task(delete_if_still_empty(vs.guild_id, before))
 
 
-async def move_member(guild_id: int, user_id: int, channel_id: int, reason: str) -> bool:
+async def move_member(guild_id: int, user_id: int, channel_id: int, reason: str) -> str | None:
+    """Move a member into a voice channel. Returns None on success, else the error.
+    Retries USER_NOT_IN_VOICE briefly: the join event can beat Fluxer's own state."""
+    err = "unknown error"
+    for attempt in range(3):
+        try:
+            await http().modify_guild_member(guild_id, user_id, channel_id=channel_id, reason=reason)
+            return None
+        except fluxer.HTTPException as e:
+            err = str(e)
+            if e.code != "USER_NOT_IN_VOICE" or attempt == 2:
+                break
+            await asyncio.sleep(1)
+    log.warning("couldn't move %s to %s: %s", user_id, channel_id, err)
+    return err
+
+
+async def remove_pts(channel_id: int) -> None:
     try:
-        await http().modify_guild_member(guild_id, user_id, channel_id=channel_id, reason=reason)
-        return True
+        await http().delete_channel(channel_id)
+    except fluxer.NotFound:
+        pass
     except fluxer.HTTPException:
-        log.exception("couldn't move %s to %s", user_id, channel_id)
-        return False
+        log.exception("couldn't delete %s", channel_id)
+        return
+    _spawned.discard(channel_id)
+    bot._channels.pop(channel_id, None)
 
 
 async def spawn_pts(guild_id: int, user_id: int, lobby: fluxer.Channel):
+    # anti-spam: one spawn per user per PTS_COOLDOWN seconds
+    now = asyncio.get_running_loop().time()
+    if now - _last_spawn.get((guild_id, user_id), -PTS_COOLDOWN) < PTS_COOLDOWN:
+        return
+    _last_spawn[(guild_id, user_id)] = now
+
     async with _vc_lock:
         siblings = [c for c in guild_channels(guild_id)
                     if c.type == VOICE_CHANNEL and c.parent_id == lobby.parent_id]
@@ -542,10 +576,17 @@ async def spawn_pts(guild_id: int, user_id: int, lobby: fluxer.Channel):
         # 1) reuse an empty spawned pts if there is one
         for c in siblings:
             if c.id in _spawned and occupants(guild_id, c.id) == 0:
-                if await move_member(guild_id, user_id, c.id, "reused empty pts"):
-                    return
+                err = await move_member(guild_id, user_id, c.id, "reused empty pts")
+                if err:
+                    await journal(guild_id, f"```\n! pts: couldn't move <@{user_id}>: {err}\n```")
+                return   # never fall through to creating another channel
 
-        # 2) otherwise take the lowest free number
+        # 2) hard cap so a broken move can never flood the server
+        if sum(1 for c in siblings if c.id in _spawned) >= PTS_MAX:
+            await journal(guild_id, f"```\n! pts: limit of {PTS_MAX} reached\n```")
+            return
+
+        # 3) otherwise take the lowest free number
         used = set()
         for c in siblings:
             suffix = (c.name or "")[len(PTS_PREFIX):]
@@ -563,32 +604,41 @@ async def spawn_pts(guild_id: int, user_id: int, lobby: fluxer.Channel):
         except fluxer.BadRequest:
             try:
                 data = await http().create_guild_channel(guild_id, **kwargs)
-            except fluxer.HTTPException:
-                log.exception("couldn't create pts channel")
+            except fluxer.HTTPException as e:
+                await journal(guild_id, f"```\n! pts: couldn't create channel: {e}\n```")
                 return
-        except fluxer.HTTPException:
-            log.exception("couldn't create pts channel (Manage Channels?)")
+        except fluxer.HTTPException as e:
+            await journal(guild_id, f"```\n! pts: couldn't create channel: {e}\n```")
             return
 
         ch = fluxer.Channel.from_data(data, http())
         bot._channels[ch.id] = ch
         _spawned.add(ch.id)
-        await move_member(guild_id, user_id, ch.id, "moved to spawned pts")
+
+        err = await move_member(guild_id, user_id, ch.id, "moved to spawned pts")
+        if err:
+            # don't leave an empty channel behind
+            await remove_pts(ch.id)
+            await journal(guild_id, f"```\n! pts: couldn't move <@{user_id}>: {err}\n```")
+
+
+async def sweep_pts():
+    """Backstop: every minute, remove spawned channels that are empty."""
+    while True:
+        await asyncio.sleep(60)
+        for cid in list(_spawned):
+            ch = bot._channels.get(cid)
+            if ch is None or ch.guild_id is None:
+                _spawned.discard(cid)
+                continue
+            if occupants(ch.guild_id, cid) == 0:
+                await remove_pts(cid)
 
 
 async def delete_if_still_empty(guild_id: int, channel_id: int):
     await asyncio.sleep(PTS_EMPTY_DELAY)
-    if channel_id not in _spawned or occupants(guild_id, channel_id) > 0:
-        return
-    try:
-        await http().delete_channel(channel_id)
-    except fluxer.NotFound:
-        pass
-    except fluxer.HTTPException:
-        log.exception("couldn't delete %s", channel_id)
-        return
-    _spawned.discard(channel_id)
-    bot._channels.pop(channel_id, None)
+    if channel_id in _spawned and occupants(guild_id, channel_id) == 0:
+        await remove_pts(channel_id)
 
 
 @bot.event
