@@ -403,7 +403,7 @@ async def cmd_sudo(msg: fluxer.Message, guild_id: int, password: str, ttl: float
             return
         await say(
             msg.channel_id,
-            f"{who}\n```\nrules accepted. welcome to {SERVER_NAME}\n```"
+            f"{who}\n```\nrules accepted. welcome to {SERVER_NAME}\n```\n"
             "pick a username: `login <username>`",
             ttl,
         )
@@ -422,7 +422,7 @@ async def cmd_sudo(msg: fluxer.Message, guild_id: int, password: str, ttl: float
     else:
         await say(
             msg.channel_id,
-            f"{who}\n```\nSorry, try again.\n```"
+            f"{who}\n```\nSorry, try again.\n```\n"
             f"(the password is in the rules). {MAX_ATTEMPTS - n} attempt(s) left.",
             ttl,
         )
