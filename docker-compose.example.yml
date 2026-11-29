@@ -1,0 +1,7 @@
+services:
+  systemd:
+    build: .
+    env_file: .env
+    volumes:
+      - ./rules.txt:/app/rules.txt:ro   # edit rules without rebuilding
+    restart: unless-stopped

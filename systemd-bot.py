@@ -18,7 +18,8 @@ What it does:
 
 Setup:
   pip install "discord.py>=2.3"
-  cp .env.example .env, fill it in, then: set -a; . ./.env; set +a; python systemd-bot.py
+  cp .env.example .env and rules.example.txt rules.txt, fill them in, then:
+  set -a; . ./.env; set +a; python systemd-bot.py   (or: docker compose up -d)
 
 Bot needs (Discord Developer Portal -> your app -> Bot):
   * Privileged Intent: MESSAGE CONTENT INTENT (on, for null purge)
@@ -34,27 +35,51 @@ import os
 import discord
 from discord.ext import commands
 
-# ─── CONFIG ──────────────────────────────────────────────────────────────────
-TOKEN            = os.environ.get("DISCORD_TOKEN", "")   # export DISCORD_TOKEN=...
+# ─── CONFIG (all from the environment / .env, see .env.example) ──────────────
+_missing: list[str] = []
 
-RULES_PASSWORD   = os.environ.get("RULES_PASSWORD", "")   # hidden (spoilered) in the rules text
-USER_ROLE_NAME   = "user"               # added on success; unlocks the server
 
-RULES_CHANNEL    = "rules"              # where the button message lives
-NULL_CHANNEL     = "null"               # messages here get purged
-NULL_PURGE_AFTER = 30                   # seconds before a null message is deleted
+def env(name: str) -> str:
+    value = os.environ.get(name, "").strip()
+    if not value:
+        _missing.append(name)
+    return value
 
-MAX_ATTEMPTS     = 3                    # wrong tries before the fake lockout msg
 
-LOUNGE_SUFFIX    = "@lounge"            # everyone gets renamed to <username>@lounge
+def env_int(name: str) -> int:
+    value = env(name)
+    try:
+        return int(value)
+    except ValueError:
+        if value:
+            _missing.append(f"{name} (not a number)")
+        return 0
 
-CHANGELOG_CHANNEL_ID = int(os.environ.get("CHANGELOG_CHANNEL_ID", "0"))   # joins + nick changes get logged here
+
+TOKEN            = env("DISCORD_TOKEN")
+SERVER_NAME      = env("SERVER_NAME")           # used in bot messages
+COMMAND_PREFIX   = env("ADMIN_PREFIX")
+
+RULES_PASSWORD   = env("RULES_PASSWORD")        # hidden (spoilered) in the rules text
+RULES_FILE       = env("RULES_FILE")            # posted by !postrules; {password}/{server} filled in
+USER_ROLE_NAME   = env("USER_ROLE")             # added on success; unlocks the server
+
+RULES_CHANNEL    = env("RULES_CHANNEL")         # where the button message lives
+NULL_CHANNEL     = env("NULL_CHANNEL")          # messages here get purged
+NULL_PURGE_AFTER = env_int("NULL_PURGE_AFTER")  # seconds before a null message is deleted
+
+MAX_ATTEMPTS     = env_int("MAX_ATTEMPTS")      # wrong tries before the fake lockout msg
+
+LOUNGE_SUFFIX    = env("NICK_SUFFIX")           # everyone gets renamed to <username><suffix>
+NICK_MAX         = env_int("NICK_MAX")          # nickname length cap
+
+CHANGELOG_CHANNEL_ID = env_int("CHANGELOG_CHANNEL_ID")   # joins + nick changes get logged here
 
 # ─── join-to-create voice ────────────────────────────────────────────────────
-LOBBY_VC_ID      = int(os.environ.get("LOBBY_VC_ID", "0"))  # join THIS channel -> get spawned your own pts
-TTY_PREFIX       = "/dev/pts/"          # spawned channels are named /dev/pts/0, /dev/pts/1...
-TTY_EMPTY_DELAY  = 10                   # seconds a tty must stay empty before delete
-TTY_BITRATE      = 128000               # 128kbps; capped to guild.bitrate_limit if lower
+LOBBY_VC_ID      = env_int("LOBBY_VC_ID")       # join THIS channel -> get spawned your own pts
+TTY_PREFIX       = env("PTS_PREFIX")            # spawned channels are named <prefix>0, <prefix>1...
+TTY_EMPTY_DELAY  = env_int("PTS_EMPTY_DELAY")   # seconds a pts must stay empty before delete
+TTY_BITRATE      = env_int("PTS_BITRATE")       # capped to guild.bitrate_limit if lower
 # ─────────────────────────────────────────────────────────────────────────────
 
 intents = discord.Intents.default()
@@ -62,7 +87,7 @@ intents.members = True          # needed for role edits + renames
 intents.message_content = True  # needed to purge null
 intents.voice_states = True     # needed for join-to-create voice
 
-bot = commands.Bot(command_prefix="!", intents=intents)
+bot = commands.Bot(command_prefix=COMMAND_PREFIX, intents=intents)
 
 # track wrong attempts per user id (resets on bot restart, which is fine)
 _attempts: dict[int, int] = {}
@@ -127,7 +152,7 @@ class SudoModal(discord.ui.Modal, title="[sudo] authentication required"):
             if n >= MAX_ATTEMPTS:
                 _attempts[member.id] = 0
                 await interaction.response.send_message(
-                    "```\nsudo: 3 incorrect password attempts\n"
+                    f"```\nsudo: {MAX_ATTEMPTS} incorrect password attempts\n"
                     "su: Authentication failure\n```\n"
                     "read the rules properly and try again.",
                     ephemeral=True,
@@ -141,13 +166,13 @@ class SudoModal(discord.ui.Modal, title="[sudo] authentication required"):
                 )
 
 
-class UsernameModal(discord.ui.Modal, title="welcome to /var/lounge"):
+class UsernameModal(discord.ui.Modal, title=f"welcome to {SERVER_NAME}"[:45]):
     username = discord.ui.TextInput(
         label="choose your username:",
         placeholder="lowercase, no leading/trailing dots",
         style=discord.TextStyle.short,
         required=True,
-        max_length=32 - len(LOUNGE_SUFFIX),
+        max_length=max(1, NICK_MAX - len(LOUNGE_SUFFIX)),
     )
 
     def __init__(self, error: str = None):
@@ -167,7 +192,7 @@ class UsernameModal(discord.ui.Modal, title="welcome to /var/lounge"):
 
         nick = _lounge_nick(name)
         try:
-            await member.edit(nick=nick, reason="chose their own /var/lounge username")
+            await member.edit(nick=nick, reason=f"chose their own {SERVER_NAME} username")
         except (discord.Forbidden, discord.HTTPException):
             pass  # can't rename the server owner via API, or missing Manage Nicknames
 
@@ -264,7 +289,7 @@ def _sanitize_username(name: str) -> str:
 
 
 def _lounge_nick(username: str) -> str:
-    base = username[: 32 - len(LOUNGE_SUFFIX)]   # discord nick cap is 32 chars
+    base = username[: NICK_MAX - len(LOUNGE_SUFFIX)]   # discord nick cap is 32 chars
     return f"{base}{LOUNGE_SUFFIX}"
 
 
@@ -275,7 +300,7 @@ async def _apply_lounge_nick(member: discord.Member):
     if member.nick == nick:
         return
     try:
-        await member.edit(nick=nick, reason="auto-login: /var/lounge shell prompt")
+        await member.edit(nick=nick, reason=f"auto-login: {SERVER_NAME} shell prompt")
     except (discord.Forbidden, discord.HTTPException):
         pass  # can't rename the server owner via API, or missing Manage Nicknames
 
@@ -361,31 +386,12 @@ async def _spawn_tty(member, lobby):
 @commands.has_permissions(administrator=True)
 async def postrules(ctx: commands.Context):
     """Run once in the rules channel (as an admin) to drop the button message."""
-    rules_text = (
-        "```\n"
-        "# /etc/rules\n"
-        "# read before executing. ignorance is not a valid flag.\n\n"
-        "1.  NSFW → /dev/null\n"
-        "    literally. porn goes in /dev/null only —\n"
-        "    where all writes are discarded anyway.\n\n"
-        "2.  follow the kernel\n"
-        "    Discord ToS applies upstream. no piracy\n"
-        "    links in public channels.\n\n"
-        "3.  what happens in /var/lounge\n"
-        "    stays in /var/lounge.\n\n"
-        "4.  unsupported platform\n"
-        "    Windows talk is a kernel taint.\n"
-        "    take it to a proprietary channel\n"
-        "    (there isn't one).\n"
-        "    exception: wine/proton — compatibility\n"
-        "    layers are load-bearing infrastructure\n\n"
-        "$ sudo accept-rules\n"
-        "[sudo] password for user: ********\n"
-        "rules accepted. welcome to /var/lounge\n"
-        "```\n"
-        f"# auth: ||{RULES_PASSWORD}||\n"
-        "Click **sudo accept-rules** below and authenticate to mount `/var/lounge`."
-    )
+    try:
+        with open(RULES_FILE, encoding="utf-8") as f:
+            rules_text = f.read().replace("{password}", RULES_PASSWORD).replace("{server}", SERVER_NAME)
+    except OSError as e:
+        await ctx.send(f"```\ncat: {RULES_FILE}: {e.strerror}\n```", delete_after=15)
+        return
     await ctx.send(rules_text, view=RulesView())
     try:
         await ctx.message.delete()
@@ -427,8 +433,6 @@ async def post(ctx: commands.Context, *, text: str):
 
 
 if __name__ == "__main__":
-    missing = [k for k, v in {"DISCORD_TOKEN": TOKEN, "RULES_PASSWORD": RULES_PASSWORD,
-               "CHANGELOG_CHANNEL_ID": CHANGELOG_CHANNEL_ID, "LOBBY_VC_ID": LOBBY_VC_ID}.items() if not v]
-    if missing:
-        raise SystemExit(f"missing env: {', '.join(missing)} (see .env.example)")
+    if _missing:
+        raise SystemExit(f"missing env: {', '.join(_missing)} (see .env.example)")
     bot.run(TOKEN)
