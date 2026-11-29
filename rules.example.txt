@@ -1,0 +1,28 @@
+```
+# /etc/rules
+# read before executing. ignorance is not a valid flag.
+
+1.  NSFW → /dev/null
+    literally. porn goes in /dev/null only —
+    where all writes are discarded anyway.
+
+2.  follow the kernel
+    Fluxer ToS applies upstream. no piracy
+    links in public channels.
+
+3.  what happens in {server}
+    stays in {server}.
+
+4.  unsupported platform
+    Windows talk is a kernel taint.
+    take it to a proprietary channel
+    (there isn't one).
+    exception: wine/proton — compatibility
+    layers are load-bearing infrastructure
+
+$ sudo accept-rules ********
+rules accepted. welcome to {server}
+$ login <username>
+```
+# auth: ||{password}||
+To mount `{server}`, type `sudo accept-rules <password>` in this channel, then pick a name with `login <username>`.

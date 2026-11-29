@@ -34,9 +34,10 @@ Run:
   cp .env.example .env               # fill in token + password
   set -a; . ./.env; set +a; python systemd-bot.py   # or: docker compose up -d
 
-Config lives in .env (see .env.example): FLUXER_TOKEN and RULES_PASSWORD are
-required; FLUXER_API_URL is only needed for a self-hosted instance
-(e.g. https://host/api/v1).
+All config lives in .env: copy .env.example and fill it in. Every value is
+required except FLUXER_API_URL (only for a self-hosted instance). The rules
+message is read from RULES_FILE (copy rules.example.txt); {password} and
+{server} in it are filled in from the env.
 """
 
 from __future__ import annotations
@@ -49,32 +50,58 @@ from typing import Any
 import fluxer
 from fluxer import Intents
 
-# ─── CONFIG ──────────────────────────────────────────────────────────────────
-TOKEN            = os.environ.get("FLUXER_TOKEN", "")
-API_URL          = os.environ.get("FLUXER_API_URL") or None   # None = fluxer.app
+# ─── CONFIG (all from the environment / .env, see .env.example) ──────────────
+_missing: list[str] = []
 
-RULES_PASSWORD   = os.environ.get("RULES_PASSWORD", "")
-USER_ROLE_NAME   = "user"                    # added on success; unlocks the server
-ADMIN_ROLE_NAMES = {"root", "sudoers"}       # may run !postrules / !setnames / !post
 
-RULES_CHANNEL    = "rules"                   # login commands work here...
-BOT_CHANNEL      = "bash_history"            # ...and here
-NULL_CHANNEL     = "null"                    # messages here get purged
-JOURNAL_CHANNEL  = "journal"                 # joins + nick changes get logged here
+def env(name: str, optional: bool = False) -> str:
+    value = os.environ.get(name, "").strip()
+    if not value and not optional:
+        _missing.append(name)
+    return value
 
-NULL_PURGE_AFTER = 30                        # seconds before a null message is deleted
-REPLY_TTL        = 20                        # seconds before bot replies in #rules vanish
-MAX_ATTEMPTS     = 3                         # wrong tries before the fake lockout msg
 
-LOUNGE_SUFFIX    = "@lounge"                 # everyone is <username>@lounge
-NICK_MAX         = 32                        # nickname length cap
+def env_int(name: str) -> int:
+    value = env(name)
+    try:
+        return int(value)
+    except ValueError:
+        if value:
+            _missing.append(f"{name} (not a number)")
+        return 0
 
-LOBBY_VC_NAME    = "/dev/ptmx"               # join THIS channel -> get your own pts
-PTS_PREFIX       = "/dev/pts/"               # spawned channels: /dev/pts/0, /dev/pts/1...
-PTS_EMPTY_DELAY  = 10                        # seconds a pts must stay empty before delete
-PTS_BITRATE      = 128000                    # dropped automatically if the server refuses it
 
-ADMIN_PREFIX     = "!"
+def env_set(name: str) -> set[str]:
+    return {part.strip() for part in env(name).split(",") if part.strip()}
+
+
+TOKEN            = env("FLUXER_TOKEN")
+API_URL          = env("FLUXER_API_URL", optional=True) or None   # None = fluxer.app
+SERVER_NAME      = env("SERVER_NAME")            # used in bot messages
+
+RULES_PASSWORD   = env("RULES_PASSWORD")
+RULES_FILE       = env("RULES_FILE")             # posted by !postrules; {password} is filled in
+USER_ROLE_NAME   = env("USER_ROLE")              # added on success; unlocks the server
+ADMIN_ROLE_NAMES = env_set("ADMIN_ROLES")        # may run admin commands (plus server owner)
+
+RULES_CHANNEL    = env("RULES_CHANNEL")          # login commands work here...
+BOT_CHANNEL      = env("BOT_CHANNEL")            # ...and here
+NULL_CHANNEL     = env("NULL_CHANNEL")           # messages here get purged
+JOURNAL_CHANNEL  = env("JOURNAL_CHANNEL")        # joins + nick changes get logged here
+
+NULL_PURGE_AFTER = env_int("NULL_PURGE_AFTER")   # seconds before a null message is deleted
+REPLY_TTL        = env_int("REPLY_TTL")          # seconds before bot replies in rules vanish
+MAX_ATTEMPTS     = env_int("MAX_ATTEMPTS")       # wrong tries before the fake lockout msg
+
+LOUNGE_SUFFIX    = env("NICK_SUFFIX")            # everyone is <username><suffix>
+NICK_MAX         = env_int("NICK_MAX")           # nickname length cap
+
+LOBBY_VC_NAME    = env("LOBBY_VC")               # join THIS channel -> get your own pts
+PTS_PREFIX       = env("PTS_PREFIX")             # spawned channels: <prefix>0, <prefix>1...
+PTS_EMPTY_DELAY  = env_int("PTS_EMPTY_DELAY")    # seconds a pts must stay empty before delete
+PTS_BITRATE      = env_int("PTS_BITRATE")        # dropped automatically if the server refuses it
+
+ADMIN_PREFIX     = env("ADMIN_PREFIX")
 # ─────────────────────────────────────────────────────────────────────────────
 
 TEXT_CHANNEL  = 0
@@ -270,7 +297,7 @@ async def on_member_join(data: dict[str, Any]):
         return
     # new arrival -> give them the shell prompt straight away
     await set_nick(guild_id, user_id, lounge_nick(sanitize_username(user["username"])),
-                   "auto-login: /var/lounge shell prompt")
+                   f"auto-login: {SERVER_NAME} shell prompt")
 
 
 @bot.event
@@ -361,7 +388,7 @@ async def cmd_sudo(msg: fluxer.Message, guild_id: int, password: str, ttl: float
             return
         await say(
             msg.channel_id,
-            f"{who}\n```\nrules accepted. welcome to /var/lounge\n```"
+            f"{who}\n```\nrules accepted. welcome to {SERVER_NAME}\n```"
             "pick a username: `login <username>`",
             ttl,
         )
@@ -373,7 +400,7 @@ async def cmd_sudo(msg: fluxer.Message, guild_id: int, password: str, ttl: float
         _attempts[user_id] = 0
         await say(
             msg.channel_id,
-            f"{who}\n```\nsudo: 3 incorrect password attempts\n"
+            f"{who}\n```\nsudo: {MAX_ATTEMPTS} incorrect password attempts\n"
             "su: Authentication failure\n```\nread the rules properly and try again.",
             ttl,
         )
@@ -408,7 +435,7 @@ async def cmd_login(msg: fluxer.Message, guild_id: int, raw: str, ttl: float | N
         return
 
     nick = lounge_nick(name)
-    if await set_nick(guild_id, msg.author.id, nick, "chose their own /var/lounge username"):
+    if await set_nick(guild_id, msg.author.id, nick, f"chose their own {SERVER_NAME} username"):
         await say(msg.channel_id, f"{who}\n```\nusername set.\nnow known as {nick}\n```", ttl)
     else:
         await say(msg.channel_id,
@@ -417,32 +444,9 @@ async def cmd_login(msg: fluxer.Message, guild_id: int, raw: str, ttl: float | N
 
 
 # ─── admin commands ──────────────────────────────────────────────────────────
-RULES_TEXT = (
-    "```\n"
-    "# /etc/rules\n"
-    "# read before executing. ignorance is not a valid flag.\n\n"
-    "1.  NSFW → /dev/null\n"
-    "    literally. porn goes in /dev/null only —\n"
-    "    where all writes are discarded anyway.\n\n"
-    "2.  follow the kernel\n"
-    "    Fluxer ToS applies upstream. no piracy\n"
-    "    links in public channels.\n\n"
-    "3.  what happens in /var/lounge\n"
-    "    stays in /var/lounge.\n\n"
-    "4.  unsupported platform\n"
-    "    Windows talk is a kernel taint.\n"
-    "    take it to a proprietary channel\n"
-    "    (there isn't one).\n"
-    "    exception: wine/proton — compatibility\n"
-    "    layers are load-bearing infrastructure\n\n"
-    "$ sudo accept-rules ********\n"
-    "rules accepted. welcome to /var/lounge\n"
-    "$ login <username>\n"
-    "```\n"
-    f"# auth: ||{RULES_PASSWORD}||\n"
-    "To mount `/var/lounge`, type `sudo accept-rules <password>` in this channel, "
-    "then pick a name with `login <username>`."
-)
+def rules_text() -> str:
+    with open(RULES_FILE, encoding="utf-8") as f:
+        return f.read().replace("{password}", RULES_PASSWORD).replace("{server}", SERVER_NAME)
 
 
 async def admin_command(msg: fluxer.Message, guild_id: int, body: str):
@@ -458,7 +462,12 @@ async def admin_command(msg: fluxer.Message, guild_id: int, body: str):
 
     if cmd == "postrules":
         await delete_quiet(msg.channel_id, msg.id)
-        await say(msg.channel_id, RULES_TEXT)
+        try:
+            text = rules_text()
+        except OSError as e:
+            await say(msg.channel_id, f"```\ncat: {RULES_FILE}: {e.strerror}\n```", 15)
+            return
+        await say(msg.channel_id, text)
 
     elif cmd == "post":
         await delete_quiet(msg.channel_id, msg.id)
@@ -583,7 +592,6 @@ async def on_channel_delete(channel):
 
 if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s: %(message)s")
-    missing = [k for k, v in {"FLUXER_TOKEN": TOKEN, "RULES_PASSWORD": RULES_PASSWORD}.items() if not v]
-    if missing:
-        raise SystemExit(f"missing env: {', '.join(missing)} (see .env.example)")
+    if _missing:
+        raise SystemExit(f"missing env: {', '.join(_missing)} (see .env.example)")
     bot.run(TOKEN)
