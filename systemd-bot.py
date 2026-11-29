@@ -31,11 +31,12 @@ Admin commands (server owner, or anyone with the `root` / `sudoers` role):
 Run:
   python -m venv .venv && . .venv/bin/activate
   pip install -r requirements.txt
-  export FLUXER_TOKEN=...            # bot token from Fluxer's developer settings
-  python systemd-bot.py
+  cp .env.example .env               # fill in token + password
+  set -a; . ./.env; set +a; python systemd-bot.py   # or: docker compose up -d
 
-Optional env: FLUXER_API_URL (self-hosted instance, e.g. https://host/api/v1),
-RULES_PASSWORD (default "penguin").
+Config lives in .env (see .env.example): FLUXER_TOKEN and RULES_PASSWORD are
+required; FLUXER_API_URL is only needed for a self-hosted instance
+(e.g. https://host/api/v1).
 """
 
 from __future__ import annotations
@@ -52,7 +53,7 @@ from fluxer import Intents
 TOKEN            = os.environ.get("FLUXER_TOKEN", "")
 API_URL          = os.environ.get("FLUXER_API_URL") or None   # None = fluxer.app
 
-RULES_PASSWORD   = os.environ.get("RULES_PASSWORD", "penguin")
+RULES_PASSWORD   = os.environ.get("RULES_PASSWORD", "")
 USER_ROLE_NAME   = "user"                    # added on success; unlocks the server
 ADMIN_ROLE_NAMES = {"root", "sudoers"}       # may run !postrules / !setnames / !post
 
@@ -582,6 +583,7 @@ async def on_channel_delete(channel):
 
 if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s: %(message)s")
-    if not TOKEN:
-        raise SystemExit("set FLUXER_TOKEN in the environment")
+    missing = [k for k, v in {"FLUXER_TOKEN": TOKEN, "RULES_PASSWORD": RULES_PASSWORD}.items() if not v]
+    if missing:
+        raise SystemExit(f"missing env: {', '.join(missing)} (see .env.example)")
     bot.run(TOKEN)
