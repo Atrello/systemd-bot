@@ -18,7 +18,7 @@ What it does:
 
 Setup:
   pip install "discord.py>=2.3"
-  Fill in the CONFIG block below, then: DISCORD_TOKEN=... python systemd-bot.py
+  cp .env.example .env, fill it in, then: set -a; . ./.env; set +a; python systemd-bot.py
 
 Bot needs (Discord Developer Portal -> your app -> Bot):
   * Privileged Intent: MESSAGE CONTENT INTENT (on, for null purge)
@@ -37,7 +37,7 @@ from discord.ext import commands
 # ─── CONFIG ──────────────────────────────────────────────────────────────────
 TOKEN            = os.environ.get("DISCORD_TOKEN", "")   # export DISCORD_TOKEN=...
 
-RULES_PASSWORD   = "penguin"   # hidden (spoilered) in the rules text
+RULES_PASSWORD   = os.environ.get("RULES_PASSWORD", "")   # hidden (spoilered) in the rules text
 USER_ROLE_NAME   = "user"               # added on success; unlocks the server
 
 RULES_CHANNEL    = "rules"              # where the button message lives
@@ -48,10 +48,10 @@ MAX_ATTEMPTS     = 3                    # wrong tries before the fake lockout ms
 
 LOUNGE_SUFFIX    = "@lounge"            # everyone gets renamed to <username>@lounge
 
-CHANGELOG_CHANNEL_ID = 1529942482874400888   # joins + nick changes get logged here
+CHANGELOG_CHANNEL_ID = int(os.environ.get("CHANGELOG_CHANNEL_ID", "0"))   # joins + nick changes get logged here
 
 # ─── join-to-create voice ────────────────────────────────────────────────────
-LOBBY_VC_ID      = 1528464636800929903  # join THIS channel -> get spawned your own tty
+LOBBY_VC_ID      = int(os.environ.get("LOBBY_VC_ID", "0"))  # join THIS channel -> get spawned your own pts
 TTY_PREFIX       = "/dev/pts/"          # spawned channels are named /dev/pts/0, /dev/pts/1...
 TTY_EMPTY_DELAY  = 10                   # seconds a tty must stay empty before delete
 TTY_BITRATE      = 128000               # 128kbps; capped to guild.bitrate_limit if lower
@@ -383,7 +383,7 @@ async def postrules(ctx: commands.Context):
         "[sudo] password for user: ********\n"
         "rules accepted. welcome to /var/lounge\n"
         "```\n"
-        "# auth: ||penguin||\n"
+        f"# auth: ||{RULES_PASSWORD}||\n"
         "Click **sudo accept-rules** below and authenticate to mount `/var/lounge`."
     )
     await ctx.send(rules_text, view=RulesView())
@@ -427,6 +427,8 @@ async def post(ctx: commands.Context, *, text: str):
 
 
 if __name__ == "__main__":
-    if not TOKEN:
-        raise SystemExit("set DISCORD_TOKEN in the environment")
+    missing = [k for k, v in {"DISCORD_TOKEN": TOKEN, "RULES_PASSWORD": RULES_PASSWORD,
+               "CHANGELOG_CHANNEL_ID": CHANGELOG_CHANNEL_ID, "LOBBY_VC_ID": LOBBY_VC_ID}.items() if not v]
+    if missing:
+        raise SystemExit(f"missing env: {', '.join(missing)} (see .env.example)")
     bot.run(TOKEN)
